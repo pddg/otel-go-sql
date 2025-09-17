@@ -3,6 +3,7 @@ module otel-go-sql
 go 1.25.1
 
 require (
+	github.com/XSAM/otelsql v0.40.0
 	github.com/go-sql-driver/mysql v1.9.3
 	github.com/jmoiron/sqlx v1.4.0
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.63.0
