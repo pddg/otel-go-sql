@@ -103,6 +103,30 @@ func (s *TodoService) GetTodoByID(ctx context.Context, id int) (*Todo, error) {
 	return &todo, nil
 }
 
+// GetAllTodos retrieves all todos
+func (s *TodoService) GetAllTodos(ctx context.Context) ([]Todo, error) {
+	ctx, span := tracer.Start(ctx, "TodoService.GetAllTodos")
+	defer span.End()
+
+	tx, err := s.db.BeginTxx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	var todos []Todo
+	query := `SELECT id, title, description, created_at FROM todos ORDER BY created_at DESC`
+	if err := tx.SelectContext(ctx, &todos, query); err != nil {
+		return nil, fmt.Errorf("failed to get todos: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	return todos, nil
+}
+
 type TodoHandler struct {
 	service *TodoService
 }
@@ -173,6 +197,22 @@ func (h *TodoHandler) GetTodoHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(todo)
 }
 
+// GetAllTodosHandler handles GET /todos
+func (h *TodoHandler) GetAllTodosHandler(w http.ResponseWriter, r *http.Request) {
+	ctx, span := tracer.Start(r.Context(), "TodoHandler.GetAllTodosHandler")
+	defer span.End()
+
+	todos, err := h.service.GetAllTodos(ctx)
+	if err != nil {
+		log.Printf("Failed to get todos: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(todos)
+}
+
 func serve() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -211,6 +251,7 @@ func serve() error {
 	todoHandler := NewTodoHandler(todoService)
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /todos", todoHandler.GetAllTodosHandler)
 	mux.HandleFunc("POST /todos", todoHandler.CreateTodoHandler)
 	mux.HandleFunc("GET /todos/{id}", todoHandler.GetTodoHandler)
 
