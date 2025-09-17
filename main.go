@@ -15,12 +15,14 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/jmoiron/sqlx"
+	"github.com/uptrace/opentelemetry-go-extra/otelsql"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 )
 
 var tracer = otel.Tracer("otel-go-sql")
@@ -237,7 +239,11 @@ func serve() error {
 	if dsn == "" {
 		dsn = "user:password@tcp(localhost:3306)/todoapp?parseTime=true"
 	}
-	db, err := sqlx.Open("mysql", dsn)
+
+	db, err := otelsql.Open("mysql", dsn,
+		otelsql.WithAttributes(semconv.DBSystemNameMySQL),
+		otelsql.WithDBName("todoapp"),
+	)
 	if err != nil {
 		return fmt.Errorf("failed to open database: %w", err)
 	}
@@ -247,7 +253,7 @@ func serve() error {
 		return fmt.Errorf("failed to ping database: %w", err)
 	}
 
-	todoService := NewTodoService(db)
+	todoService := NewTodoService(sqlx.NewDb(db, "mysql"))
 	todoHandler := NewTodoHandler(todoService)
 
 	mux := http.NewServeMux()
