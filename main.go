@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -243,6 +244,7 @@ func serve() error {
 		otelsql.WithAttributes(
 			semconv.DBSystemNameMySQL,
 		),
+		otelsql.WithAttributesGetter(attributeGetter),
 		otelsql.WithSpanOptions(otelsql.SpanOptions{
 			DisableErrSkip: true,
 		}),
@@ -285,6 +287,21 @@ func serve() error {
 		return fmt.Errorf("HTTP server failed: %w", err)
 	}
 	return nil
+}
+
+func attributeGetter(ctx context.Context, method otelsql.Method, query string, args []driver.NamedValue) []attribute.KeyValue {
+	if len(args) == 0 {
+		return nil
+	}
+	attrs := make([]attribute.KeyValue, len(args))
+	for i, arg := range args {
+		argName := arg.Name
+		if argName == "" {
+			argName = strconv.Itoa(arg.Ordinal)
+		}
+		attrs[i] = semconv.DBQueryParameter(argName, fmt.Sprintf("%v", arg.Value))
+	}
+	return attrs
 }
 
 func main() {
