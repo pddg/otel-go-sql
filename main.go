@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,12 +16,14 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/jmoiron/sqlx"
+	"go.nhat.io/otelsql"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 )
 
 var tracer = otel.Tracer("otel-go-sql")
@@ -213,6 +216,19 @@ func (h *TodoHandler) GetAllTodosHandler(w http.ResponseWriter, r *http.Request)
 	json.NewEncoder(w).Encode(todos)
 }
 
+func traceQuery(ctx context.Context, query string, args []driver.NamedValue) []attribute.KeyValue {
+	attrs := make([]attribute.KeyValue, 0, len(args)+1)
+	attrs = append(attrs, semconv.DBQueryText(query))
+	for _, arg := range args {
+		argName := arg.Name
+		if argName == "" {
+			argName = strconv.Itoa(arg.Ordinal)
+		}
+		attrs = append(attrs, semconv.DBQueryParameter(argName, fmt.Sprintf("%v", arg.Value)))
+	}
+	return attrs
+}
+
 func serve() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -237,7 +253,20 @@ func serve() error {
 	if dsn == "" {
 		dsn = "user:password@tcp(localhost:3306)/todoapp?parseTime=true"
 	}
-	db, err := sqlx.Open("mysql", dsn)
+
+	driverName, err := otelsql.Register("mysql",
+		otelsql.WithSystem(semconv.DBSystemNameMySQL),
+		otelsql.DisableErrSkip(),
+		otelsql.TracePing(),
+		otelsql.TraceLastInsertID(),
+		otelsql.TraceRowsAffected(),
+		otelsql.TraceRowsClose(),
+		otelsql.TraceQuery(traceQuery),
+	)
+	if err != nil {
+		return fmt.Errorf("failed to register otelsql driver: %w", err)
+	}
+	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return fmt.Errorf("failed to open database: %w", err)
 	}
@@ -247,7 +276,7 @@ func serve() error {
 		return fmt.Errorf("failed to ping database: %w", err)
 	}
 
-	todoService := NewTodoService(db)
+	todoService := NewTodoService(sqlx.NewDb(db, "mysql"))
 	todoHandler := NewTodoHandler(todoService)
 
 	mux := http.NewServeMux()
