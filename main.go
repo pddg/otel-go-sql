@@ -80,6 +80,46 @@ func (s *TodoService) CreateTodo(ctx context.Context, title, description string)
 	return todo, nil
 }
 
+// CreateTodosBatch creates multiple todo items in a single transaction
+func (s *TodoService) CreateTodosBatch(ctx context.Context, todos []CreateTodoRequest) (int, error) {
+	ctx, span := tracer.Start(ctx, "TodoService.CreateTodosBatch")
+	defer span.End()
+
+	if len(todos) == 0 {
+		return 0, nil
+	}
+
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	todoMaps := make([]map[string]any, len(todos))
+	for i, todo := range todos {
+		todoMaps[i] = map[string]any{
+			"title":       todo.Title,
+			"description": todo.Description,
+		}
+	}
+	query := `INSERT INTO todos (title, description, created_at) VALUES (:title, :description, NOW())`
+	result, err := tx.NamedExecContext(ctx, query, todoMaps)
+	if err != nil {
+		return 0, fmt.Errorf("failed to insert todos: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	return int(rowsAffected), nil
+}
+
 // GetTodoByID retrieves a todo by its ID
 func (s *TodoService) GetTodoByID(ctx context.Context, id int) (*Todo, error) {
 	ctx, span := tracer.Start(ctx, "TodoService.GetTodoByID")
@@ -143,6 +183,10 @@ type CreateTodoRequest struct {
 	Description string `json:"description"`
 }
 
+type CreateTodosBatchRequest struct {
+	Todos []CreateTodoRequest `json:"todos"`
+}
+
 // CreateTodoHandler handles POST /todos
 func (h *TodoHandler) CreateTodoHandler(w http.ResponseWriter, r *http.Request) {
 	ctx, span := tracer.Start(r.Context(), "TodoHandler.CreateTodoHandler")
@@ -168,6 +212,45 @@ func (h *TodoHandler) CreateTodoHandler(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(todo)
+}
+
+// CreateTodosBatchHandler handles POST /todos/batch
+func (h *TodoHandler) CreateTodosBatchHandler(w http.ResponseWriter, r *http.Request) {
+	ctx, span := tracer.Start(r.Context(), "TodoHandler.CreateTodosBatchHandler")
+	defer span.End()
+
+	var req CreateTodosBatchRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	if len(req.Todos) == 0 {
+		http.Error(w, "At least one todo is required", http.StatusBadRequest)
+		return
+	}
+
+	// Validate each todo
+	for i, todo := range req.Todos {
+		if todo.Title == "" {
+			http.Error(w, fmt.Sprintf("Title is required for todo at index %d", i), http.StatusBadRequest)
+			return
+		}
+	}
+
+	createdCount, err := h.service.CreateTodosBatch(ctx, req.Todos)
+	if err != nil {
+		log.Printf("Failed to create todos batch: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"created_count": createdCount,
+		"message":       "Todos created successfully",
+	})
 }
 
 // GetTodoHandler handles GET /todos/{id}
@@ -264,6 +347,7 @@ func serve() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /todos", todoHandler.GetAllTodosHandler)
 	mux.HandleFunc("POST /todos", todoHandler.CreateTodoHandler)
+	mux.HandleFunc("POST /todos/batch", todoHandler.CreateTodosBatchHandler)
 	mux.HandleFunc("GET /todos/{id}", todoHandler.GetTodoHandler)
 
 	srv := &http.Server{
