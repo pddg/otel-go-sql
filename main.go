@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/XSAM/otelsql"
@@ -130,6 +131,38 @@ func (s *TodoService) GetAllTodos(ctx context.Context) ([]Todo, error) {
 	return todos, nil
 }
 
+// GetTodosByIDs retrieves todos by multiple IDs using IN clause
+func (s *TodoService) GetTodosByIDs(ctx context.Context, ids []int) ([]Todo, error) {
+	ctx, span := tracer.Start(ctx, "TodoService.GetTodosByIDs")
+	defer span.End()
+
+	if len(ids) == 0 {
+		return []Todo{}, nil
+	}
+
+	tx, err := s.db.BeginTxx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	query, args, err := sqlx.In("SELECT id, title, description, created_at FROM todos WHERE id IN (?) ORDER BY created_at DESC", ids)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build IN query: %w", err)
+	}
+
+	var todos []Todo
+	if err := tx.SelectContext(ctx, &todos, query, args...); err != nil {
+		return nil, fmt.Errorf("failed to get todos: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	return todos, nil
+}
+
 type TodoHandler struct {
 	service *TodoService
 }
@@ -216,6 +249,53 @@ func (h *TodoHandler) GetAllTodosHandler(w http.ResponseWriter, r *http.Request)
 	json.NewEncoder(w).Encode(todos)
 }
 
+// GetTodosByIDsHandler handles GET /todos/batch?ids=1,2,3
+func (h *TodoHandler) GetTodosByIDsHandler(w http.ResponseWriter, r *http.Request) {
+	ctx, span := tracer.Start(r.Context(), "TodoHandler.GetTodosByIDsHandler")
+	defer span.End()
+
+	idsParam := r.URL.Query().Get("ids")
+	if idsParam == "" {
+		http.Error(w, "ids parameter is required", http.StatusBadRequest)
+		return
+	}
+
+	span.SetAttributes(attribute.String("todo.ids", idsParam))
+
+	// Parse comma-separated IDs
+	idStrs := strings.Split(idsParam, ",")
+
+	// Convert to integers
+	var ids []int
+	for _, idStr := range idStrs {
+		idStr = strings.TrimSpace(idStr)
+		if idStr == "" {
+			continue
+		}
+		id, err := strconv.Atoi(idStr)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Invalid ID: %s", idStr), http.StatusBadRequest)
+			return
+		}
+		ids = append(ids, id)
+	}
+
+	if len(ids) == 0 {
+		http.Error(w, "No valid IDs provided", http.StatusBadRequest)
+		return
+	}
+
+	todos, err := h.service.GetTodosByIDs(ctx, ids)
+	if err != nil {
+		log.Printf("Failed to get todos by IDs: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(todos)
+}
+
 func serve() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -265,6 +345,7 @@ func serve() error {
 	mux.HandleFunc("GET /todos", todoHandler.GetAllTodosHandler)
 	mux.HandleFunc("POST /todos", todoHandler.CreateTodoHandler)
 	mux.HandleFunc("GET /todos/{id}", todoHandler.GetTodoHandler)
+	mux.HandleFunc("GET /todos/batch", todoHandler.GetTodosByIDsHandler)
 
 	srv := &http.Server{
 		Addr:    ":8080",
